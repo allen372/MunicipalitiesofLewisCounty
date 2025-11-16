@@ -1,0 +1,147 @@
+import streamlit as st
+import requests
+import pandas as pd
+from typing import List, Tuple
+import folium
+from streamlit_folium import st_folium
+
+# === CONFIG ===
+st.set_page_config(page_title="Lowville Boundary Checker", layout="wide")
+st.title("🗺️ Lowville, NY - Address Boundary Checker")
+st.markdown("Enter addresses to check if they fall **inside** the Village of Lowville (custom polygon).")
+
+# Predefined polygon (lon, lat)
+POLYGON = [
+    (-75.47879566795251, 43.85650476819839),
+    (-75.63149504769999, 43.7943111604217),
+    (-75.58713078146931, 43.74751518800059),
+    (-75.43593695722146, 43.76840505657438),
+    (-75.45801399482242, 43.801535511539754),
+]
+
+# === GEOCODING ===
+@st.cache_data(ttl=3600, show_spinner=False)
+def geocode_address(address: str) -> Tuple[float, float] | None:
+    url = "https://nominatim.openstreetmap.org/search"
+    params = {"q": address, "format": "json", "limit": 1}
+    headers = {"User-Agent": "LowvilleBoundaryApp/1.0 (contact@example.com)"}
+    
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        if data:
+            lat = float(data[0]["lat"])
+            lon = float(data[0]["lon"])
+            return lon, lat
+    except:
+        pass
+    return None
+
+# === POINT IN POLYGON ===
+def is_point_in_polygon(point: Tuple[float, float], polygon: List[Tuple[float, float]]) -> bool:
+    x, y = point
+    n = len(polygon)
+    inside = False
+    p1x, p1y = polygon[0]
+    for i in range(n + 1):
+        p2x, p2y = polygon[i % n]
+        if y > min(p1y, p2y):
+            if y <= max(p2y, p1y):
+                if x <= max(p1x, p2x):
+                    if p1y != p2y:
+                        xinters = (y - p1y) * (p2x - p1x) / (p2y - p1y) + p1x
+                    if p1x == p2x or x <= xinters:
+                        inside = not inside
+        p1x, p1y = p2x, p2y
+    return inside
+
+# === PROCESS ADDRESSES ===
+def process_addresses(addresses: List[str]):
+    results = []
+    for addr in addresses:
+        with st.spinner(f"Geocoding: {addr}"):
+            coords = geocode_address(addr.strip())
+            inside = is_point_in_polygon(coords, POLYGON) if coords else False
+            results.append({
+                "Address": addr.strip(),
+                "Longitude": coords[0] if coords else None,
+                "Latitude": coords[1] if coords else None,
+                "Inside Lowville": "YES" if inside else "NO",
+                "Status": "✅ Inside" if inside else "❌ Outside"
+            })
+    return pd.DataFrame(results)
+
+# === INPUT METHODS ===
+tab1, tab2 = st.tabs(["📝 Enter Addresses", "📄 Upload CSV"])
+
+with tab1:
+    address_input = st.text_area(
+        "Enter one address per line:",
+        height=200,
+        placeholder="5551 River Street, Lowville NY 13367\n7618 State Route 12, Lowville NY 13367"
+    )
+    addresses = [line.strip() for line in address_input.split("\n") if line.strip()]
+
+with tab2:
+    uploaded_file = st.file_uploader("Upload CSV with column: `address`", type="csv")
+    if uploaded_file:
+        df_upload = pd.read_csv(uploaded_file)
+        if "address" not in df_upload.columns:
+            st.error("CSV must have a column named `address`")
+        else:
+            addresses = df_upload["address"].dropna().astype(str).tolist()
+            st.success(f"Loaded {len(addresses)} addresses from file.")
+
+# === RUN CHECK ===
+if st.button("Check Addresses", type="primary") and addresses:
+    with st.spinner("Processing all addresses..."):
+        df_results = process_addresses(addresses)
+
+    # === DISPLAY RESULTS ===
+    st.subheader("Results")
+    st.dataframe(df_results[["Address", "Inside Lowville", "Status"]], use_container_width=True)
+
+    # === MAP VISUALIZATION ===
+    st.subheader("Map View")
+    if df_results["Latitude"].notna().any():
+        # Center map on Lowville
+        m = folium.Map(location=[43.7867, -75.4920], zoom_start=13, tiles="CartoDB positron")
+
+        # Draw polygon
+        folium.Polygon(
+            locations=POLYGON,
+            color="blue",
+            weight=3,
+            fill=True,
+            fill_color="lightblue",
+            fill_opacity=0.3,
+            tooltip="Lowville Village Boundary"
+        ).add_to(m)
+
+        # Add points
+        for _, row in df_results.iterrows():
+            if pd.notna(row["Latitude"]):
+                color = "green" if row["Inside Lowville"] == "YES" else "red"
+                folium.CircleMarker(
+                    location=[row["Latitude"], row["Longitude"]],
+                    radius=6,
+                    color=color,
+                    fill=True,
+                    fill_color=color,
+                    popup=f"<b>{row['Address']}</b><br>{row['Status']}"
+                ).add_to(m)
+
+        st_folium(m, width=700, height=500)
+    else:
+        st.warning("No valid coordinates found to display on map.")
+
+else:
+    if addresses:
+        st.info("Click **Check Addresses** to start.")
+    else:
+        st.info("Enter or upload addresses to begin.")
+
+# === FOOTER ===
+st.markdown("---")
+st.caption("Polygon: Custom outline of Village of Lowville, NY | Geocoding: OpenStreetMap Nominatim | App by Streamlit")
